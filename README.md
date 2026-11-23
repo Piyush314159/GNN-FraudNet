@@ -457,3 +457,29 @@ The GNN message-passing framework applied here originates from work on the [Bell
 <p align="center">
   Made by <a href="https://piyush314159.github.io">Piyush</a> · IIT Hyderabad
 </p>
+
+## SQL prediction and investigation history
+
+SQLite is initialized automatically at API startup. Successful predictions and
+completed investigations are stored before returning success. Streamed reports
+are stored before the final `done` event. Existing response fields and model
+calculations are unchanged; the graph and ChromaDB keep their existing roles.
+No database installation or extra Python dependency is needed.
+
+The database is `data/history/fraudnet.sqlite3` by default. Docker Compose mounts
+`data/history` so records survive container replacement. `HISTORY_DB_PATH` can
+change the location; SQL persistence is always active. Back up this directory
+while the service is stopped (or use SQLite's backup API while it is running).
+
+Use the new endpoints to retrieve saved work without rerunning inference:
+
+- `GET /history/predictions?node_id=0&limit=50&offset=0`
+- `GET /history/investigations?node_id=0&limit=50&offset=0`
+- `GET /history/investigations/1` (complete saved response)
+
+Omit `node_id` to list all records. Results are newest first; limits are 1–200.
+Tables are `predictions` and `investigations`, linked by `prediction_id`. Raw
+feature submissions are not retained. Failed or interrupted streams are not
+recorded as completed investigations. A write failure produces HTTP 503 (or
+an SSE error before `done`) so an unsaved result is never reported as saved.
+History starts with new requests; previous API responses were not persisted.

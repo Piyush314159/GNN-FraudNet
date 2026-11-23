@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 
 @pytest.fixture
-def test_client(mock_model, mock_graph_data):
+def test_client(mock_model, mock_graph_data, tmp_path):
     """Create a test client with mock services."""
     from src.services.prediction import PredictionService
     from src.services.explainability import ExplainabilityService
@@ -22,6 +22,8 @@ def test_client(mock_model, mock_graph_data):
 
     # Import app without triggering lifespan (we'll set up state manually)
     from api.main import app
+    from src.services.history import HistoryStore
+    app.state.history_store = HistoryStore(tmp_path / "history.sqlite3")
 
     # Manually set up app state
     pred_svc = PredictionService()
@@ -113,3 +115,47 @@ class TestDashboard:
         response = test_client.get("/")
         assert response.status_code == 200
         assert "text/html" in response.headers["content-type"]
+
+
+class TestHistory:
+    def test_predictions_are_saved_without_changing_response(self, test_client):
+        response = test_client.get("/predict/0")
+        assert response.status_code == 200
+        history = test_client.get("/history/predictions?node_id=0").json()
+        assert len(history) == 1
+        assert history[0]["fraud_probability"] == response.json()["fraud_probability"]
+        assert test_client.get("/history/predictions?node_id=1").json() == []
+        assert test_client.get("/history/predictions?limit=201").status_code == 422
+        assert test_client.get("/history/investigations/999").status_code == 404
+
+    def test_investigation_is_retrievable(self, test_client):
+        from api.main import app
+        app.state.investigation_agent = MagicMock()
+        app.state.investigation_agent.investigate.return_value = {
+            "node_id": 0, "investigation_report": "saved report", "errors": []
+        }
+        response = test_client.post("/investigate/0")
+        assert response.status_code == 200
+        history = test_client.get("/history/investigations?node_id=0").json()
+        saved = test_client.get(f'/history/investigations/{history[0]["id"]}').json()
+        assert saved["result"] == response.json()
+
+    def test_stream_saves_and_preserves_events(self, test_client):
+        from api.main import app
+        def stream(**kwargs):
+            yield 'data: {"type": "chunk", "text": "hello"}\n\n'
+            kwargs["on_complete"]({"node_id": 0, "investigation_report": "hello"})
+            yield 'data: {"type": "done"}\n\n'
+        app.state.investigation_agent = MagicMock()
+        app.state.investigation_agent.investigate_stream.side_effect = stream
+        response = test_client.get("/investigate/stream/0")
+        assert response.status_code == 200
+        assert '"type": "done"' in response.text
+        history = test_client.get("/history/investigations").json()
+        assert history[0]["source"] == "stream"
+
+    def test_storage_failure_is_explicit(self, test_client):
+        import sqlite3
+        from api.main import app
+        with patch.object(app.state.history_store, "save_prediction", side_effect=sqlite3.OperationalError("disk full")):
+            assert test_client.get("/predict/0").status_code == 503

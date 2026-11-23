@@ -17,6 +17,8 @@ HOW TO RUN:
 """
 import logging
 import os
+import json
+import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
@@ -45,10 +47,12 @@ from src.config import (
     APP_PORT,
     DATA_PATH,
     GEMINI_API_KEY,
+    HISTORY_DB_PATH,
     LOG_LEVEL,
     MODEL_PATH,
     NUM_FEATURES,
 )
+from src.services.history import HistoryStore
 
 # Configure logging
 logging.basicConfig(
@@ -147,6 +151,7 @@ def _init_services(app: FastAPI) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    app.state.history_store = HistoryStore(HISTORY_DB_PATH)
     _init_services(app)
     yield
 
@@ -200,11 +205,13 @@ def predict(request: TransactionRequest):
         probs = torch.softmax(logits, dim=1)[0]
 
     fraud_prob = probs[1].item()
-    return FraudResponse(
+    response = FraudResponse(
         fraud_probability=fraud_prob,
         label="illicit" if fraud_prob >= 0.5 else "licit",
         confidence=_confidence_bucket(fraud_prob),
     )
+    _save_prediction(response)
+    return response
 
 
 @app.get("/predict/{node_id}", response_model=FraudResponse)
@@ -218,12 +225,14 @@ def predict_by_node(node_id: int):
         probs = torch.softmax(logits[node_id], dim=0)
 
     fraud_prob = probs[1].item()
-    return FraudResponse(
+    response = FraudResponse(
         fraud_probability=fraud_prob,
         label="illicit" if fraud_prob >= 0.5 else "licit",
         confidence=_confidence_bucket(fraud_prob),
         node_id=node_id,
     )
+    _save_prediction(response)
+    return response
 
 
 # ── New Endpoints ────────────────────────────────────────────────────────────
@@ -263,7 +272,9 @@ def investigate_node(
         logger.error("Investigation failed for node %d: %s", node_id, e)
         raise HTTPException(status_code=500, detail=f"Investigation failed: {e}")
 
-    return _format_investigation_response(result)
+    response = _format_investigation_response(result)
+    _save_investigation(response)
+    return response
 
 
 @app.get("/investigate/stream/{node_id}")
@@ -288,14 +299,59 @@ def investigate_node_stream(
     if node_id < 0 or node_id >= data.num_nodes:
         raise HTTPException(status_code=404, detail=f"Node {node_id} not found")
 
+    def stream():
+        try:
+            yield from agent.investigate_stream(
+                node_id=node_id,
+                include_shap=include_shap,
+                explanation_top_k=explanation_top_k,
+                on_complete=lambda result: _save_investigation(
+                    _format_investigation_response(result), source="stream"
+                ),
+            )
+        except HTTPException as exc:
+            yield f'data: {json.dumps({"type": "error", "message": exc.detail})}\n\n'
+
     return StreamingResponse(
-        agent.investigate_stream(
-            node_id=node_id,
-            include_shap=include_shap,
-            explanation_top_k=explanation_top_k,
-        ),
+        stream(),
         media_type="text/event-stream"
     )
+
+
+def _save_prediction(response):
+    try:
+        app.state.history_store.save_prediction(response.model_dump(mode="json"))
+    except sqlite3.Error:
+        logger.exception("Unable to save prediction history")
+        raise HTTPException(status_code=503, detail="Prediction history storage unavailable; retry the request.")
+
+
+def _save_investigation(response, source="request"):
+    try:
+        app.state.history_store.save_investigation(response.model_dump(mode="json"), source=source)
+    except sqlite3.Error:
+        logger.exception("Unable to save investigation history")
+        raise HTTPException(status_code=503, detail="Investigation history storage unavailable; retry the request.")
+
+
+@app.get("/history/predictions")
+def prediction_history(node_id: Optional[int] = Query(None, ge=0),
+                       limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0)):
+    return app.state.history_store.list_predictions(node_id, limit, offset)
+
+
+@app.get("/history/investigations")
+def investigation_history(node_id: Optional[int] = Query(None, ge=0),
+                          limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0)):
+    return app.state.history_store.list_investigations(node_id, limit, offset)
+
+
+@app.get("/history/investigations/{investigation_id}")
+def saved_investigation(investigation_id: int):
+    result = app.state.history_store.get_investigation(investigation_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Saved investigation not found")
+    return result
 
 
 @app.get("/node/{node_id}")

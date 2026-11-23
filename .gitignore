@@ -1,5 +1,6 @@
 data/raw/*.csv
 data/processed/*.pt
+data/history/
 
 # Virtual environment
 .venv/

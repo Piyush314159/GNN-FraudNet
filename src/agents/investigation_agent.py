@@ -261,9 +261,12 @@ class InvestigationAgent:
             "duration_seconds": round(duration, 3),
         }
 
-    def investigate_stream(self, node_id: int, include_shap: bool = False, explanation_top_k: int = 10):
+    def investigate_stream(self, node_id: int, include_shap: bool = False, explanation_top_k: int = 10,
+                           on_complete=None):
         """Yields SSE-compatible progress and report chunks."""
         import json
+        start_time = time.time()
+        report_parts = []
         
         yield f'data: {json.dumps({"type": "status", "message": "Predicting node fraud probability..."})}\n\n'
         
@@ -305,11 +308,19 @@ class InvestigationAgent:
             from src.llm.report_generator import ReportGenerator
             sections = self.investigation_service.format_context_for_llm(context)
             report = ReportGenerator._fallback_report(context, sections, retrieved_docs)
+            report_parts.append(report)
             yield f'data: {json.dumps({"type": "chunk", "text": report})}\n\n'
         else:
             for chunk in self.report_generator.generate_report_stream(
                 context, retrieved_docs, self.investigation_service
             ):
+                report_parts.append(chunk)
                 yield f'data: {json.dumps({"type": "chunk", "text": chunk})}\n\n'
         
+        if on_complete is not None:
+            on_complete({
+                **state,
+                "investigation_report": "".join(report_parts),
+                "duration_seconds": round(time.time() - start_time, 3),
+            })
         yield f'data: {json.dumps({"type": "done"})}\n\n'

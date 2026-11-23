@@ -21,6 +21,7 @@ load_dotenv(_PROJECT_ROOT / ".env")
 PROJECT_ROOT = _PROJECT_ROOT
 MODEL_PATH = os.getenv("MODEL_PATH", "results/best_graphsage.pt")
 DATA_PATH = os.getenv("DATA_PATH", "data/processed/elliptic_graph.pt")
+HISTORY_DB_PATH = os.getenv("HISTORY_DB_PATH", str(PROJECT_ROOT / "data" / "history" / "fraudnet.sqlite3"))
 CHROMA_DB_PATH = os.getenv("CHROMA_DB_PATH", "knowledge_base/chroma_db")
 RAG_DOCUMENTS_DIR = PROJECT_ROOT / "src" / "rag" / "documents"
 
